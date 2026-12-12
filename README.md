@@ -82,7 +82,8 @@ Add both the filesystem server and CLDGeminiPDF server to your `claude_desktop_c
       ],
       "env": {
         "GEMINI_API_KEY": "your_api_key_here",
-        "GEMINI_MODEL": "gemini-2.0-flash"
+        "GEMINI_MODEL": "gemini-2.0-flash",
+        "PDF_DOCUMENT_ROOT": "/path/to/your/documents"
       }
     }
   }
@@ -93,6 +94,7 @@ Add both the filesystem server and CLDGeminiPDF server to your `claude_desktop_c
 - Replace `/path/to/your/documents` with the directory containing your PDF files
 - Replace `/path/to/CLDGeminiPDF.v1.0.0.jar` with the actual path to your downloaded JAR file
 - Replace `your_api_key_here` with your actual Gemini API key
+- Set `PDF_DOCUMENT_ROOT` to the directory that holds the PDFs to analyze. It is required: the analyzer only reads regular `.pdf` files inside this directory (no symbolic links, no network/UNC paths, at most 20 MB) and refuses every other file URI
 
 #### Example Paths:
 - **Windows**: `"C:\\Users\\YourName\\Downloads\\CLDGeminiPDF.v1.0.0.jar"`
@@ -163,7 +165,7 @@ Look for key terms and potential risks.
    - Restart Claude Desktop after updating the configuration
 
 2. **"PDF file not found or not readable"**
-   - Verify the file path is correct and within the filesystem server's allowed directory
+   - Verify the file path is correct and inside the directory set by `PDF_DOCUMENT_ROOT`
     - Ensure the PDF file exists and is readable
     - Check file permissions
 
