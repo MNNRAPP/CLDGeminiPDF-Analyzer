@@ -16,12 +16,22 @@ import org.apache.pdfbox.text.PDFTextStripper;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystemNotFoundException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.*;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -35,6 +45,11 @@ public class GeminiPdfAnalyzerServer {
     // Configuration from environment variables
     private static final String GEMINI_API_KEY = System.getenv("GEMINI_API_KEY");
     private static final String GEMINI_MODEL_NAME = System.getenv().getOrDefault("GEMINI_MODEL", "gemini-2.0-flash");
+    // Only PDFs inside this directory may be read and sent to Gemini.
+    private static final String PDF_DOCUMENT_ROOT = System.getenv("PDF_DOCUMENT_ROOT");
+    // Gemini rejects inline requests above 20 MB.
+    private static final int MAX_PDF_BYTES = 20 * 1024 * 1024;
+    private static final byte[] PDF_HEADER = "%PDF-".getBytes(StandardCharsets.US_ASCII);
 
     // Available models list (can be overridden by environment variable)
     private static final List<String> AVAILABLE_MODELS = Arrays.asList(
@@ -135,23 +150,23 @@ public class GeminiPdfAnalyzerServer {
                             LOGGER.info("Using model: " + modelToUse);
 
                             try {
-                                // Get PDF file
-                                File pdfFile = getPdfFileFromUri(pdfUriString);
-
-                                if (!pdfFile.exists() || !pdfFile.canRead()) {
-                                    LOGGER.warning("PDF file does not exist or cannot be read: " + pdfFile.getAbsolutePath());
-                                    return new CallToolResult(List.of(new TextContent("Error: PDF file not found or not readable at: " + pdfFile.getAbsolutePath())), true);
+                                byte[] pdfBytes;
+                                try {
+                                    pdfBytes = readAllowedPdf(pdfUriString);
+                                } catch (RejectedPdfException e) {
+                                    LOGGER.warning("Rejected PDF URI: " + e.getMessage());
+                                    return new CallToolResult(List.of(new TextContent("Error: " + e.getMessage())), true);
                                 }
 
                                 // Try direct PDF upload first
                                 LOGGER.info("Attempting direct PDF upload to Gemini...");
                                 try {
-                                    String response = sendPdfDirectlyToGemini(pdfFile, originalPrompt, modelToUse);
+                                    String response = sendPdfDirectlyToGemini(pdfBytes, originalPrompt, modelToUse);
                                     return new CallToolResult(List.of(new TextContent(response)), false);
                                 } catch (Exception e) {
                                     LOGGER.warning("Direct PDF upload failed, falling back to text extraction: " + e.getMessage());
                                     // Fall back to text extraction method
-                                    String response = sendExtractedTextToGemini(pdfFile, originalPrompt, modelToUse);
+                                    String response = sendExtractedTextToGemini(pdfBytes, originalPrompt, modelToUse);
                                     return new CallToolResult(List.of(new TextContent(response)), false);
                                 }
 
@@ -207,8 +222,16 @@ public class GeminiPdfAnalyzerServer {
      * Send PDF directly to Gemini using multimodal API
      */
     private static String sendPdfDirectlyToGemini(File pdfFile, String prompt, String model) throws IOException, InterruptedException {
-        // Read PDF as bytes
-        byte[] pdfBytes = Files.readAllBytes(pdfFile.toPath());
+        byte[] pdfBytes;
+        try (FileChannel channel = FileChannel.open(pdfFile.toPath(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            pdfBytes = readBoundedPdf(channel);
+        } catch (RejectedPdfException e) {
+            throw new IOException(e.getMessage());
+        }
+        return sendPdfDirectlyToGemini(pdfBytes, prompt, model);
+    }
+
+    private static String sendPdfDirectlyToGemini(byte[] pdfBytes, String prompt, String model) throws IOException, InterruptedException {
         String base64Pdf = Base64.getEncoder().encodeToString(pdfBytes);
 
         // Create multimodal request
@@ -265,11 +288,11 @@ public class GeminiPdfAnalyzerServer {
     /**
      * Fallback method: Extract text and send to Gemini
      */
-    private static String sendExtractedTextToGemini(File pdfFile, String prompt, String model) throws IOException, InterruptedException {
+    private static String sendExtractedTextToGemini(byte[] pdfBytes, String prompt, String model) throws IOException, InterruptedException {
         LOGGER.info("Using text extraction fallback method...");
 
         String pdfText;
-        try (PDDocument document = Loader.loadPDF(pdfFile)) {
+        try (PDDocument document = Loader.loadPDF(pdfBytes)) {
             PDFTextStripper stripper = new PDFTextStripper();
             pdfText = stripper.getText(document);
         }
@@ -307,45 +330,152 @@ public class GeminiPdfAnalyzerServer {
         throw new IOException("Gemini API error: " + geminiResponse.statusCode() + " - " + geminiResponse.body());
     }
 
-    /**
-     * Simplified method to handle file URI conversion
-     */
-    private static File getPdfFileFromUri(String uriString) throws URISyntaxException {
-        // Handle different URI formats
-        if (uriString.startsWith("file:///")) {
-            // Remove file:/// prefix and handle Windows paths
-            String path = uriString.substring(8);
-
-            // On Windows, file URIs might have an extra slash before the drive letter
-            if (path.matches("^/[a-zA-Z]:.*")) {
-                path = path.substring(1);
-            }
-
-            // Replace forward slashes with system-appropriate separators
-            path = path.replace('/', File.separatorChar);
-
-            // Handle URL-encoded spaces and special characters
-            try {
-                path = java.net.URLDecoder.decode(path, "UTF-8");
-            } catch (Exception e) {
-                LOGGER.warning("Failed to decode path: " + e.getMessage());
-            }
-
-            return new File(path);
-        } else if (uriString.startsWith("file://")) {
-            // Handle file:// (two slashes)
-            String path = uriString.substring(7);
-            path = path.replace('/', File.separatorChar);
-            try {
-                path = java.net.URLDecoder.decode(path, "UTF-8");
-            } catch (Exception e) {
-                LOGGER.warning("Failed to decode path: " + e.getMessage());
-            }
-            return new File(path);
-        } else {
-            // Try to parse as standard URI
-            URI uri = new URI(uriString);
-            return new File(uri);
+    static final class RejectedPdfException extends Exception {
+        RejectedPdfException(String message) {
+            super(message);
         }
+    }
+
+    /**
+     * Resolves a caller-supplied file URI to a regular PDF file inside PDF_DOCUMENT_ROOT and returns
+     * its bytes. Nothing outside the document root is stat'ed or opened, so network (UNC/WebDAV)
+     * paths are never touched. Error messages never include the resolved path.
+     */
+    private static byte[] readAllowedPdf(String uriString) throws RejectedPdfException {
+        Path root = documentRoot();
+        Path relative = relativePathInRoot(uriString, root);
+
+        List<Path> chain = new ArrayList<>();
+        Path current = root;
+        for (Path name : relative) {
+            current = current.resolve(name.toString());
+            chain.add(current);
+        }
+        Path target = chain.get(chain.size() - 1);
+
+        try {
+            List<Object> identities = new ArrayList<>();
+            for (int i = 0; i < chain.size(); i++) {
+                BasicFileAttributes attrs = Files.readAttributes(chain.get(i), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                boolean last = i == chain.size() - 1;
+                boolean acceptable = !attrs.isSymbolicLink() && !attrs.isOther()
+                        && (last ? attrs.isRegularFile() : attrs.isDirectory());
+                if (!acceptable) {
+                    throw new RejectedPdfException("The PDF must be a regular file inside the document directory (no symbolic links).");
+                }
+                identities.add(fileIdentity(attrs));
+            }
+
+            try (FileChannel channel = FileChannel.open(target, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                // The checks above are by path; refuse if anything on that path was replaced before the open.
+                for (int i = 0; i < chain.size(); i++) {
+                    BasicFileAttributes attrs = Files.readAttributes(chain.get(i), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                    if (attrs.isSymbolicLink() || !identities.get(i).equals(fileIdentity(attrs))) {
+                        throw new RejectedPdfException("The PDF file changed while it was being opened.");
+                    }
+                }
+                return readBoundedPdf(channel);
+            }
+        } catch (IOException e) {
+            throw new RejectedPdfException("PDF file not found or not readable inside the document directory.");
+        }
+    }
+
+    private static Object fileIdentity(BasicFileAttributes attrs) {
+        Object key = attrs.fileKey();
+        return key != null ? key : List.of(attrs.creationTime(), attrs.isDirectory());
+    }
+
+    private static Path documentRoot() throws RejectedPdfException {
+        if (PDF_DOCUMENT_ROOT == null || PDF_DOCUMENT_ROOT.isBlank()) {
+            throw new RejectedPdfException("PDF_DOCUMENT_ROOT is not set. Configure it with the directory that holds the PDFs to analyze.");
+        }
+        try {
+            Path root = Path.of(PDF_DOCUMENT_ROOT).toRealPath();
+            if (!Files.isDirectory(root)) {
+                throw new RejectedPdfException("PDF_DOCUMENT_ROOT is not a directory.");
+            }
+            return root;
+        } catch (IOException | InvalidPathException e) {
+            throw new RejectedPdfException("PDF_DOCUMENT_ROOT does not name an existing directory.");
+        }
+    }
+
+    /**
+     * Purely lexical: parses the URI and returns the normalized path relative to the document root
+     * without touching the filesystem.
+     */
+    private static Path relativePathInRoot(String uriString, Path realRoot) throws RejectedPdfException {
+        RejectedPdfException invalid = new RejectedPdfException(
+                "Only file URIs for PDFs inside the document directory are allowed (e.g. file:///path/to/document.pdf).");
+        if (uriString == null) {
+            throw invalid;
+        }
+        URI uri;
+        try {
+            uri = new URI(uriString);
+        } catch (URISyntaxException e) {
+            throw invalid;
+        }
+        if (!"file".equalsIgnoreCase(uri.getScheme()) || uri.isOpaque()
+                || (uri.getRawAuthority() != null && !uri.getRawAuthority().isEmpty())
+                || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+            throw invalid;
+        }
+        String rawPath = uri.getRawPath();
+        String lowerRawPath = rawPath == null ? "" : rawPath.toLowerCase(Locale.ROOT);
+        if (lowerRawPath.contains("%2f") || lowerRawPath.contains("%5c") || lowerRawPath.contains("%00")) {
+            throw invalid;
+        }
+        String path = uri.getPath();
+        // A leading "//" becomes a UNC path on Windows, so it must never reach the filesystem.
+        if (path == null || !path.startsWith("/") || path.startsWith("//")
+                || path.indexOf('\\') >= 0 || path.indexOf('\0') >= 0) {
+            throw invalid;
+        }
+
+        Path candidate;
+        try {
+            candidate = Path.of(uri);
+        } catch (IllegalArgumentException | FileSystemNotFoundException e) {
+            throw invalid;
+        }
+        if (!candidate.isAbsolute() || candidate.toString().startsWith("\\\\")) {
+            throw invalid;
+        }
+        candidate = candidate.normalize();
+        Path fileName = candidate.getFileName();
+        if (fileName == null || !fileName.toString().toLowerCase(Locale.ROOT).endsWith(".pdf")) {
+            throw new RejectedPdfException("Only .pdf files can be analyzed.");
+        }
+
+        List<Path> bases = new ArrayList<>();
+        bases.add(realRoot);
+        try {
+            bases.add(Path.of(PDF_DOCUMENT_ROOT).toAbsolutePath().normalize());
+        } catch (InvalidPathException ignored) {
+            // realRoot alone is still a valid base
+        }
+        for (Path base : bases) {
+            if (candidate.startsWith(base) && !candidate.equals(base)) {
+                return base.relativize(candidate);
+            }
+        }
+        throw new RejectedPdfException("The PDF must be inside the document directory configured by PDF_DOCUMENT_ROOT.");
+    }
+
+    private static byte[] readBoundedPdf(FileChannel channel) throws IOException, RejectedPdfException {
+        InputStream in = Channels.newInputStream(channel);
+        byte[] header = in.readNBytes(PDF_HEADER.length);
+        if (!Arrays.equals(header, PDF_HEADER)) {
+            throw new RejectedPdfException("The file is not a PDF.");
+        }
+        byte[] rest = in.readNBytes(MAX_PDF_BYTES - PDF_HEADER.length + 1);
+        if (header.length + rest.length > MAX_PDF_BYTES) {
+            throw new RejectedPdfException("The PDF is larger than the " + (MAX_PDF_BYTES / (1024 * 1024)) + " MB limit.");
+        }
+        byte[] all = Arrays.copyOf(header, header.length + rest.length);
+        System.arraycopy(rest, 0, all, header.length, rest.length);
+        return all;
     }
 }
